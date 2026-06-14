@@ -28,14 +28,14 @@ public class NotificationsConsumer(
                 _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
                 await _channel.ExchangeDeclareAsync(
-                    exchange: ExchangeName,
-                    type: ExchangeType.Fanout,
+                    exchange: "orders.dlx",
+                    type: ExchangeType.Direct,
                     durable: true,
                     cancellationToken: stoppingToken
                 );
 
                 await _channel.QueueDeclareAsync(
-                    queue: QueueName,
+                    queue: "notifications.dlq",
                     durable: true,
                     exclusive: true,
                     autoDelete: true,
@@ -43,29 +43,48 @@ public class NotificationsConsumer(
                 );
 
                 await _channel.QueueBindAsync(
+                    queue: "notifications.dlq",
+                    exchange: "orders.dlx",
+                    routingKey: "notifications",
+                    cancellationToken: stoppingToken
+                );
+
+                await _channel.QueueDeclareAsync(
                     queue: QueueName,
-                    exchange: ExchangeName,
-                    routingKey: string.Empty,
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        { "x-dead-letter-exchange", "orders.dlx" },
+                        { "x-dead-letter-routing-key", "notifications" }
+                    },
                     cancellationToken: stoppingToken
                 );
 
                 var consumer = new AsyncEventingBasicConsumer(_channel);
                 consumer.ReceivedAsync += async (_, ea) =>
                 {
-                    var json = Encoding.UTF8.GetString(ea.Body.ToArray());
-                    var order = JsonSerializer.Deserialize<OrderCreated>(json);
-
-                    if (order is not null)
+                    try
                     {
-                        logger.LogInformation(
-                            "Notification sent: order {OrderId} confirmed for {Quantity} units of product {ProductId}",
-                            order.OrderId,
-                            order.Quantity,
-                            order.ProductId
-                        );
-                    }
+                        var json = Encoding.UTF8.GetString(ea.Body.ToArray());
+                        var order = JsonSerializer.Deserialize<OrderCreated>(json)
+                            ?? throw new Exception("Invalid message payload");
 
-                    await _channel.BasicAckAsync(ea.DeliveryTag, false);
+                        logger.LogInformation(
+                                "Notification sent: order {OrderId} confirmed for {Quantity} units of product {ProductId}",
+                                order.OrderId,
+                                order.Quantity,
+                                order.ProductId
+                            );
+
+                        await _channel.BasicAckAsync(ea.DeliveryTag, false);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Failed to process message, sending to DLQ");
+                        await _channel.BasicNackAsync(ea.DeliveryTag, false, requeue: false);
+                    }
                 };
 
                 await _channel.BasicConsumeAsync(QueueName, autoAck: false, consumer: consumer, cancellationToken: stoppingToken);

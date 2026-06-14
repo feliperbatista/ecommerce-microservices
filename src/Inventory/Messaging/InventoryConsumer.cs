@@ -28,9 +28,24 @@ public class InventoryConsumer(
                 _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
                 await _channel.ExchangeDeclareAsync(
-                    exchange: ExchangeName,
-                    type: ExchangeType.Fanout,
+                    exchange: "orders.dlx",
+                    type: ExchangeType.Direct,
                     durable: true,
+                    cancellationToken: stoppingToken
+                );
+
+                await _channel.QueueDeclareAsync(
+                    queue: "inventory.dlq",
+                    durable: true,
+                    exclusive: false,
+                    autoDelete: false,
+                    cancellationToken: stoppingToken
+                );
+
+                await _channel.QueueBindAsync(
+                    queue: "inventory.dlq",
+                    exchange: "orders.dlx",
+                    routingKey: "inventory",
                     cancellationToken: stoppingToken
                 );
 
@@ -39,28 +54,32 @@ public class InventoryConsumer(
                     durable: true,
                     exclusive: false,
                     autoDelete: false,
-                    cancellationToken: stoppingToken
-                );
-
-                await _channel.QueueBindAsync(
-                    queue: QueueName,
-                    exchange: ExchangeName,
-                    routingKey: string.Empty,
+                    arguments: new Dictionary<string, object?>
+                    {
+                        { "x-dead-letter-exchange", "orders.dlx" },
+                        { "x-dead-letter-routing-key", "inventory" },
+                    },
                     cancellationToken: stoppingToken
                 );
 
                 var consumer = new AsyncEventingBasicConsumer(_channel);
                 consumer.ReceivedAsync += async (_, ea) =>
                 {
-                    var json = Encoding.UTF8.GetString(ea.Body.ToArray());
-                    var order = JsonSerializer.Deserialize<OrderCreated>(json);
-
-                    if (order is not null)
+                    try
                     {
+                        var json = Encoding.UTF8.GetString(ea.Body.ToArray());
+                        var order = JsonSerializer.Deserialize<OrderCreated>(json) 
+                            ?? throw new Exception("Invalid message payload");
+                        
                         logger.LogInformation("Inventory updated: {Quantity} units reserved for order {OrderId}", order.Quantity, order.OrderId);
-                    }
 
-                    await _channel.BasicAckAsync(ea.DeliveryTag, false);
+                        await _channel.BasicAckAsync(ea.DeliveryTag, false);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(ex, "Failed to process message, sending to DLQ");
+                        await _channel.BasicNackAsync(ea.DeliveryTag, false, requeue: false);
+                    }
                 };
 
                 await _channel.BasicConsumeAsync(QueueName, autoAck: false, consumer: consumer, cancellationToken: stoppingToken);
