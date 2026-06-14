@@ -1,0 +1,74 @@
+using System.Text;
+using System.Text.Json;
+using Contracts;
+using RabbitMQ.Client;
+using RabbitMQ.Client.Events;
+
+namespace Inventory.Messaging;
+
+public class InventoryConsumer(
+    ILogger<InventoryConsumer> logger,
+    IConfiguration configuration
+    ) : BackgroundService
+{
+    private readonly string _hostName = configuration["RabbitMQ:Host"] ?? "localhost";
+    private IConnection? _connection;
+    private IChannel? _channel;
+    private const string ExchangeName = "orders";
+    private const string QueueName = "inventory";
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        var factory = new ConnectionFactory { HostName = _hostName };
+        _connection = await factory.CreateConnectionAsync(stoppingToken);
+        _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
+
+        await _channel.ExchangeDeclareAsync(
+            exchange: ExchangeName,
+            type: ExchangeType.Fanout,
+            durable: true,
+            cancellationToken: stoppingToken
+        );
+
+        await _channel.QueueDeclareAsync(
+            queue: QueueName,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            cancellationToken: stoppingToken
+        );
+
+        await _channel.QueueBindAsync(
+            queue: QueueName,
+            exchange: ExchangeName,
+            routingKey: string.Empty,
+            cancellationToken: stoppingToken
+        );
+
+        var consumer = new AsyncEventingBasicConsumer(_channel);
+        consumer.ReceivedAsync += async (_, ea) =>
+        {
+            var json = Encoding.UTF8.GetString(ea.Body.ToArray());
+            var order = JsonSerializer.Deserialize<OrderCreated>(json);
+
+            if (order is not null)
+            {
+                logger.LogInformation("Inventory updated: {Quantity} units reserved for order {OrderId}", order.Quantity, order.OrderId);
+            }
+
+            await _channel.BasicAckAsync(ea.DeliveryTag, false);
+        };
+
+        await _channel.BasicConsumeAsync(QueueName, autoAck: false, consumer: consumer, cancellationToken: stoppingToken);
+
+        await Task.Delay(Timeout.Infinite, stoppingToken);
+    }
+
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        if (_channel is not null) await _channel.DisposeAsync();
+        if (_connection is not null) await _connection.DisposeAsync();
+
+        await base.StopAsync(cancellationToken);
+    }
+}
